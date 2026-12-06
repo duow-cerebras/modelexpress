@@ -87,9 +87,10 @@ def _parse_ib_rate_gbps(rate_str: str) -> float | None:
 def _gpu_pci_bdf(device_id: int) -> str | None:
     """Return the PCIe BDF ('0000:0f:00.0') for a CUDA visible device.
 
-    Uses torch.cuda.get_device_properties; the CUDA runtime handles
-    CUDA_VISIBLE_DEVICES filtering, so device_id here is the visible
-    index that the worker drives.
+    Uses torch.cuda.get_device_properties, which on a ROCm build of PyTorch
+    reports the HIP device. The runtime handles CUDA_VISIBLE_DEVICES (or
+    HIP_VISIBLE_DEVICES) filtering, so device_id here is the visible index
+    that the worker drives.
     """
     try:
         props = torch.cuda.get_device_properties(device_id)
@@ -102,11 +103,26 @@ def _gpu_pci_bdf(device_id: int) -> str | None:
     return f"{domain:04x}:{bus:02x}:{dev:02x}.0"
 
 
-_NVIDIA_PCI_VENDOR = "0x10de"
+# (PCI vendor, accepted PCI class prefixes) of the GPUs ranks run on. Class
+# 0x03xxxx is "display controller": NVIDIA GPUs enumerate as 0x030000 (VGA) or
+# 0x030200 (3D controller), and matching the prefix covers both. AMD Instinct
+# accelerators enumerate as 0x120000 ("processing accelerator") and Radeon
+# GPUs as display controllers; AMD also owns the PCIe bridges (0x0604xx) in
+# front of its accelerators, which the class prefix keeps out.
+_NVIDIA_GPU_PCI = ("0x10de", ("0x03",))
+_AMD_GPU_PCI = ("0x1002", ("0x03", "0x12"))
+
+
+def _host_gpu_pci_identity() -> tuple[str, tuple[str, ...]]:
+    """The GPUs to count: AMD on a ROCm build of PyTorch, NVIDIA otherwise."""
+    if getattr(torch.version, "hip", None):
+        return _AMD_GPU_PCI
+    return _NVIDIA_GPU_PCI
 
 
 def _host_gpu_bdfs() -> list[str]:
-    """Every NVIDIA GPU on the host, whether or not this process can see it.
+    """Every GPU on the host of the platform's vendor, whether or not this
+    process can see it.
 
     The assignment below spreads GPUs across rails by counting how many GPUs it
     has already placed on each one, which only spreads anything if every rank
@@ -129,6 +145,7 @@ def _host_gpu_bdfs() -> list[str]:
     except OSError:
         return []
 
+    gpu_vendor, gpu_classes = _host_gpu_pci_identity()
     out: list[str] = []
     for bdf in entries:
         base = f"/sys/bus/pci/devices/{bdf}"
@@ -136,12 +153,7 @@ def _host_gpu_bdfs() -> list[str]:
         pci_class = _read_str_file(f"{base}/class")
         if vendor is None or pci_class is None:
             continue
-        # Class 0x03xxxx is "display controller"; NVIDIA GPUs enumerate as
-        # 0x030000 (VGA) or 0x030200 (3D controller), and matching the prefix
-        # covers both without pinning the check to one of them.
-        if vendor.lower() == _NVIDIA_PCI_VENDOR and pci_class.lower().startswith(
-            "0x03"
-        ):
+        if vendor.lower() == gpu_vendor and pci_class.lower().startswith(gpu_classes):
             out.append(bdf)
     return out
 
@@ -229,6 +241,31 @@ def _nic_has_accessible_verbs_device(nic_name: str) -> bool:
     )
 
 
+_ZERO_GID = "0000:0000:0000:0000:0000:0000:0000:0000"
+
+
+def _roce_port_has_gid(nic_name: str, port: int = 1) -> bool:
+    """Return whether a RoCE port has a GID in this network namespace.
+
+    A RoCE GID is bound to a network interface, and a container sees GIDs
+    only for the interfaces in its own network namespace. Where an RDMA
+    device plugin exposes every host HCA, the container finds populated GID
+    tables only on the HCAs behind its own interfaces; UCX fails to open the
+    others. Ports with any other link layer (InfiniBand) are not filtered.
+    """
+    port_dir = f"/sys/class/infiniband/{nic_name}/ports/{port}"
+    if _read_str_file(f"{port_dir}/link_layer") != "Ethernet":
+        return True
+    try:
+        entries = os.listdir(f"{port_dir}/gids")
+    except OSError:
+        return False
+    return any(
+        (gid := _read_str_file(f"{port_dir}/gids/{entry}")) and gid != _ZERO_GID
+        for entry in entries
+    )
+
+
 def _list_compute_ib_nics(
     min_rate_gbps: float | None = None,
 ) -> list[tuple[str, int, float, list[str]]]:
@@ -249,6 +286,9 @@ def _list_compute_ib_nics(
       - NICs whose verbs device is not exposed in the container. Kubernetes
         RDMA device plugins commonly expose one ``uverbs`` device while the
         host's complete InfiniBand sysfs remains visible.
+      - RoCE NICs whose port 1 has no GID in this network namespace. Other
+        plugins expose every ``uverbs`` device, and then only the GID table
+        tells the container's own HCAs apart (see ``_roce_port_has_gid``).
       - NICs without a /ports/1 directory.
       - NICs whose port-1 rate is below the effective threshold.
         If min_rate_gbps is None (default), the threshold is set to
@@ -284,6 +324,8 @@ def _list_compute_ib_nics(
         if "bond" in name:
             continue
         if not _nic_has_accessible_verbs_device(name):
+            continue
+        if not _roce_port_has_gid(name):
             continue
         port_dir = f"{base}/{name}/ports/1"
         if not os.path.isdir(port_dir):

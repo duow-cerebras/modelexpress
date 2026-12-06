@@ -29,6 +29,10 @@ as a plain Kubernetes Deployment. For workers managed by NVIDIA Dynamo, see
   `examples/p2p_transfer_k8s/client/vllm/aws_efa/` show the image, device
   resource, and environment it needs, and the README's Verify section shows how
   to confirm the EFA fabric was used.
+- AMD GPUs: run a ROCm build of PyTorch with a ROCm NIXL build in the image.
+  Pods that share a host need `NIXL_UCX_TLS=^rocm_ipc,cma,posix,sysv,xpmem,knem`
+  so same-host peers use RDMA; `docs/DEPLOYMENT.md` (AMD GPUs (ROCm)) covers
+  the NIXL package, pool registration, and NIC selection.
 - The model path must resolve to the configuration and tokenizer files on every
   replica.
 

@@ -34,7 +34,7 @@ from .metrics import metrics as transfer_metrics
 from ._nixl import load_nixl_api
 from .accelerators import (
     AcceleratorBackend,
-    CudaAcceleratorBackend,
+    default_accelerator_backend,
 )
 from .types import ManifestMismatchError, TensorDescriptor
 
@@ -158,7 +158,7 @@ def _spanning_descriptors(
 ) -> list[tuple[TensorDescriptor, int, int]]:
     """Descriptors that run past the allocation containing their start address.
 
-    ``allocations`` is the sorted output of ``_find_cuda_allocations`` for the
+    ``allocations`` is the sorted output of ``_find_device_allocations`` for the
     same descriptors. Returns ``(descriptor, alloc_base, alloc_size)`` tuples.
     """
     bases = [base for base, _ in allocations]
@@ -192,7 +192,7 @@ class NixlTransferManager:
         self._agent_name = agent_name
         self._device_id = device_id
         self._listen_port = listen_port
-        self._accelerator_backend = accelerator_backend or CudaAcceleratorBackend()
+        self._accelerator_backend = accelerator_backend or default_accelerator_backend()
 
         self._backend = _resolve_nixl_backend()
         self._backends = [self._backend]
@@ -444,10 +444,12 @@ class NixlTransferManager:
         Register tensors with NIXL for RDMA access.
 
         With pool registration on (the default), discovers the unique
-        cudaMalloc allocations backing the tensors via cuMemGetAddressRange
-        and registers each allocation as a single NIXL block. This
-        dramatically reduces the number of memory registrations (kernel
-        ibv_reg_mr calls, rkeys, and bytes in the agent metadata blob)
+        device allocations backing the tensors through the accelerator
+        backend's allocation query (cuMemGetAddressRange on CUDA,
+        hipMemGetAddressRange on ROCm) and registers each allocation as a
+        single NIXL block. This dramatically reduces the number of memory
+        registrations (kernel ibv_reg_mr calls, rkeys, and bytes in the agent
+        metadata blob)
         without changing transfer semantics: receive_from_source still
         matches by tensor name and builds per-tensor RDMA descriptors that
         target addresses inside the registered allocations.
@@ -492,7 +494,7 @@ class NixlTransferManager:
             if name in vram_names
         ]
 
-        # Phase 1: Discover CUDA allocation boundaries (if pool reg enabled)
+        # Phase 1: Discover device allocation boundaries (if pool reg enabled)
         alloc_discovery_start = time.perf_counter()
         if (
             _pool_reg_enabled()
@@ -501,7 +503,7 @@ class NixlTransferManager:
             and all(t.is_cuda for t in vram_tensors)
         ):
             if self._accelerator_backend.supports_pool_reg():
-                allocations = self._find_cuda_allocations(vram_descriptors)
+                allocations = self._find_device_allocations(vram_descriptors)
                 # A tensor that runs past its allocation (e.g. a VA reservation
                 # backed by several mappings) cannot be covered by one
                 # registration: the allocation is too short, and registering
@@ -511,7 +513,7 @@ class NixlTransferManager:
                     first, alloc_base, alloc_size = spanning[0]
                     raise RuntimeError(
                         f"{len(spanning)} of {len(vram_descriptors)} tensors "
-                        "extend past the CUDA allocation containing their start "
+                        "extend past the device allocation containing their start "
                         f"address and cannot be registered. First: {first.name} "
                         f"at 0x{first.addr:x} ({first.size} bytes) in allocation "
                         f"[0x{alloc_base:x}, 0x{alloc_base + alloc_size:x})"
@@ -943,55 +945,55 @@ class NixlTransferManager:
 
         return self._metadata
 
-    @staticmethod
-    def _find_cuda_allocations(
+    def _find_device_allocations(
+        self,
         descriptors: list[TensorDescriptor],
     ) -> list[tuple[int, int]]:
         """
-        Find unique CUDA allocations backing the tensor descriptors.
+        Find unique device allocations backing the tensor descriptors.
 
-        Uses cuMemGetAddressRange (cuda-python binding for the v2 driver
-        ABI) to query each tensor's containing cudaMalloc block. Adjacent
-        allocations in virtual address space are NOT merged: UCX's rcache
-        produces broken rkeys when a single registered region spans
-        multiple cudaMalloc blocks, even when they happen to be adjacent.
-        Each unique allocation is registered independently.
+        Asks the accelerator backend for each tensor's containing allocation
+        (cuMemGetAddressRange on CUDA, hipMemGetAddressRange on ROCm).
+        Adjacent allocations in virtual address space are NOT merged: UCX's
+        rcache produces broken rkeys when a single registered region spans
+        multiple allocations, even when they happen to be adjacent. Each
+        unique allocation is registered independently.
 
         Args:
             descriptors: List of tensor descriptors
 
         Returns:
             Sorted list of (alloc_base, alloc_size) tuples for unique
-            CUDA allocations.
+            device allocations.
 
         Raises:
-            RuntimeError: a tensor runs past the allocation containing its
-                start address, so no single registration could cover it.
+            RuntimeError: the backend cannot resolve a tensor's address, or a
+                tensor runs past the allocation containing its start address,
+                so no single registration could cover it.
         """
         if not descriptors:
             return []
 
-        from cuda.bindings import driver as cuda_driver
-
+        backend = self._accelerator_backend
         seen: dict[int, int] = {}  # alloc_base -> alloc_size
 
         for desc in descriptors:
-            err, alloc_base, alloc_size = cuda_driver.cuMemGetAddressRange(desc.addr)
-            if err != cuda_driver.CUresult.CUDA_SUCCESS:
+            try:
+                base_int, alloc_size = backend.allocation_range(desc.addr)
+            except RuntimeError as exc:
                 raise RuntimeError(
-                    f"cuMemGetAddressRange failed ({err.name}) for tensor "
-                    f"'{desc.name}' at 0x{desc.addr:x}. Is the tensor on a CUDA device?"
-                )
-            base_int = int(alloc_base)
-            alloc_end = base_int + int(alloc_size)
+                    f"{exc} for tensor '{desc.name}'. Is the tensor on a "
+                    f"{backend.name} device?"
+                ) from exc
+            alloc_end = base_int + alloc_size
             if desc.addr + desc.size > alloc_end:
                 raise RuntimeError(
                     f"Tensor '{desc.name}' at 0x{desc.addr:x} ({desc.size} bytes) "
-                    f"extends past its CUDA allocation "
+                    f"extends past its {backend.name} allocation "
                     f"[0x{base_int:x}, 0x{alloc_end:x})"
                 )
             if base_int not in seen:
-                seen[base_int] = int(alloc_size)
+                seen[base_int] = alloc_size
 
         return sorted(seen.items())
 

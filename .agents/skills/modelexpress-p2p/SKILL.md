@@ -26,7 +26,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Make inference replicas start faster by reading weights over NIXL from a
 replica that already has them in memory, instead of from storage. Weights on
-the accelerator (CUDA or Intel XPU) move accelerator to accelerator; with vLLM
+the accelerator (CUDA, AMD ROCm, or Intel XPU) move accelerator to accelerator; with vLLM
 and SGLang, MX clients that support it also move parameters the engine keeps in
 host memory. The first replica loads from storage and publishes itself as a
 source; later replicas with the same model and layout discover it through

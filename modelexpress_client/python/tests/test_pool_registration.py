@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for allocation discovery (cuMemGetAddressRange), the MX_POOL_REG toggle,
-and receive_from_source manifest validation."""
+"""Tests for allocation discovery (the accelerator backend's allocation query),
+the MX_POOL_REG toggle, and receive_from_source manifest validation."""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ import pytest
 import torch
 
 from modelexpress import nixl_transfer, p2p_pb2
-from modelexpress.accelerators import CudaAcceleratorBackend, NIXL_ACCELERATOR_MEM_TYPE
+from modelexpress.accelerators import (
+    CudaAcceleratorBackend,
+    NIXL_ACCELERATOR_MEM_TYPE,
+    RocmAcceleratorBackend,
+    rocm,
+)
 from modelexpress.nixl_transfer import (
     _arena_single_mr_forced,
     NixlTransferManager,
@@ -37,6 +42,12 @@ def _desc(name: str, addr: int, size: int) -> TensorDescriptor:
         size=size,
         device_id=0,
         dtype="torch.float16",
+    )
+
+
+def _cuda_manager() -> NixlTransferManager:
+    return NixlTransferManager(
+        agent_name="test", device_id=0, accelerator_backend=CudaAcceleratorBackend()
     )
 
 
@@ -125,14 +136,14 @@ class TestPoolRegEnabled:
         assert _pool_reg_enabled() is False
 
 
-class TestFindCudaAllocations:
+class TestFindDeviceAllocations:
     def test_empty_returns_empty(self):
-        assert NixlTransferManager._find_cuda_allocations([]) == []
+        assert _cuda_manager()._find_device_allocations([]) == []
 
     def test_single_tensor_single_allocation(self, fake_driver):
         # Tensor at 0x1100 inside a 4 KiB allocation starting at 0x1000.
         fake = fake_driver([(0x1000, 0x1000)])
-        result = NixlTransferManager._find_cuda_allocations([_desc("w", 0x1100, 64)])
+        result = _cuda_manager()._find_device_allocations([_desc("w", 0x1100, 64)])
         assert result == [(0x1000, 0x1000)]
         assert fake.calls == 1
 
@@ -144,7 +155,7 @@ class TestFindCudaAllocations:
             _desc("w1", 0x1100, 64),
             _desc("w2", 0x1200, 64),
         ]
-        result = NixlTransferManager._find_cuda_allocations(descriptors)
+        result = _cuda_manager()._find_device_allocations(descriptors)
         # All three queries hit, but the result is deduplicated by alloc_base.
         assert result == [(0x1000, 0x1000)]
         assert fake.calls == 3
@@ -164,7 +175,7 @@ class TestFindCudaAllocations:
             _desc("w1", 0x1010, 64),
             _desc("w2", 0x2010, 64),
         ]
-        result = NixlTransferManager._find_cuda_allocations(descriptors)
+        result = _cuda_manager()._find_device_allocations(descriptors)
         assert result == [
             (0x1000, 0x1000),
             (0x2000, 0x1000),
@@ -185,21 +196,21 @@ class TestFindCudaAllocations:
             _desc("w0", 0x1010, 64),
             _desc("w1", 0x2010, 64),
         ]
-        result = NixlTransferManager._find_cuda_allocations(descriptors)
+        result = _cuda_manager()._find_device_allocations(descriptors)
         assert result == [(0x1000, 0x1000), (0x2000, 0x1000)]
 
     def test_tensor_past_allocation_end_raises(self, fake_driver):
         # One VA range backed by two mappings reads as two allocations.
         fake_driver([(0x1000, 0x1000), (0x2000, 0x1000)])
         with pytest.raises(RuntimeError, match="'w' at 0x1f00 .* extends past"):
-            NixlTransferManager._find_cuda_allocations([_desc("w", 0x1F00, 0x200)])
+            _cuda_manager()._find_device_allocations([_desc("w", 0x1F00, 0x200)])
 
     def test_driver_error_raises_runtime_error(self, fake_driver):
         from cuda.bindings import driver
 
         fake_driver(allocations=[], err_override=driver.CUresult.CUDA_ERROR_UNKNOWN)
         with pytest.raises(RuntimeError, match="cuMemGetAddressRange failed"):
-            NixlTransferManager._find_cuda_allocations([_desc("w", 0x1000, 64)])
+            _cuda_manager()._find_device_allocations([_desc("w", 0x1000, 64)])
 
     def test_driver_error_includes_tensor_name(self, fake_driver):
         from cuda.bindings import driver
@@ -208,8 +219,38 @@ class TestFindCudaAllocations:
             allocations=[], err_override=driver.CUresult.CUDA_ERROR_INVALID_VALUE
         )
         with pytest.raises(RuntimeError, match="'w_named'"):
-            NixlTransferManager._find_cuda_allocations([_desc("w_named", 0x1000, 64)])
+            _cuda_manager()._find_device_allocations([_desc("w_named", 0x1000, 64)])
 
+
+    def test_lookup_goes_through_the_manager_backend(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(
+            name="other", pool_reg=True, allocations=[(0x1000, 0x1000), (0x8000, 0x100)]
+        )
+        mgr = NixlTransferManager(agent_name="test", device_id=0, accelerator_backend=backend)
+
+        result = mgr._find_device_allocations(
+            [_desc("w0", 0x8010, 16), _desc("w1", 0x1000, 64)]
+        )
+
+        assert result == [(0x1000, 0x1000), (0x8000, 0x100)]
+
+    def test_backend_error_names_the_tensor_and_backend(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(name="other", pool_reg=True)
+        mgr = NixlTransferManager(agent_name="test", device_id=0, accelerator_backend=backend)
+
+        with pytest.raises(
+            RuntimeError, match="no allocation at 0x1000 for tensor 'w'. Is the tensor on a other device"
+        ):
+            mgr._find_device_allocations([_desc("w", 0x1000, 64)])
+
+    def test_tensor_past_allocation_end_names_the_backend(self, mock_accelerator_backend_cls):
+        backend = mock_accelerator_backend_cls(
+            name="other", pool_reg=True, allocations=[(0x1000, 0x1000)]
+        )
+        mgr = NixlTransferManager(agent_name="test", device_id=0, accelerator_backend=backend)
+
+        with pytest.raises(RuntimeError, match="extends past its other allocation"):
+            mgr._find_device_allocations([_desc("w", 0x1F00, 0x200)])
 
 class TestSpanningDescriptors:
     def test_tensors_inside_allocations_are_not_reported(self):
@@ -260,7 +301,7 @@ class TestRawDescriptorMemType:
         base = backing.data_ptr()
         mgr = self._make_manager()
         # Each tensor ends exactly at the end of its own allocation.
-        mgr._find_cuda_allocations = MagicMock(
+        mgr._find_device_allocations = MagicMock(
             return_value=[(base, 16), (base + 16, 16)]
         )
         mgr.register_tensors({"a": first, "b": second})
@@ -279,7 +320,7 @@ class TestRawDescriptorMemType:
         base = backing.data_ptr()
         mgr = self._make_manager()
         # One VA range backed by two separately mapped segments.
-        mgr._find_cuda_allocations = MagicMock(return_value=[(base, 8), (base + 8, 8)])
+        mgr._find_device_allocations = MagicMock(return_value=[(base, 8), (base + 8, 8)])
 
         with pytest.raises(RuntimeError) as exc_info:
             mgr.register_tensors({"workspace": tensor})
@@ -298,7 +339,7 @@ class TestRawDescriptorMemType:
         main.is_cuda = True
         draft = backing[4:6]
         mgr = self._make_manager()
-        mgr._find_cuda_allocations = MagicMock(
+        mgr._find_device_allocations = MagicMock(
             return_value=[(backing.data_ptr(), backing.numel() * backing.element_size())]
         )
 
@@ -314,11 +355,11 @@ class TestRawDescriptorMemType:
         mgr = NixlTransferManager(agent_name="test", device_id=3)
         mgr._agent = MagicMock()
         mgr._agent.get_agent_metadata.return_value = b"metadata"
-        mgr._find_cuda_allocations = MagicMock(
+        mgr._find_device_allocations = MagicMock(
             side_effect=AssertionError("CPU address")
         )
         assert mgr.register_tensors({"w": tensor}) == b"metadata"
-        mgr._find_cuda_allocations.assert_not_called()
+        mgr._find_device_allocations.assert_not_called()
         mgr._agent.register_memory.assert_called_once_with(
             [(tensor.data_ptr(), 16, 0, "")], mem_type="DRAM", backends=["UCX"]
         )
@@ -360,7 +401,7 @@ class TestRawDescriptorMemType:
         monkeypatch.setenv("MX_POOL_REG", "1")
         empty = torch.empty(0, dtype=torch.float32)
         mgr = self._make_manager()
-        mgr._find_cuda_allocations = MagicMock(
+        mgr._find_device_allocations = MagicMock(
             side_effect=AssertionError(
                 "pool discovery should not run without registrable tensors"
             )
@@ -368,7 +409,7 @@ class TestRawDescriptorMemType:
 
         assert mgr.register_tensors({"empty": empty}) == b"metadata"
 
-        mgr._find_cuda_allocations.assert_not_called()
+        mgr._find_device_allocations.assert_not_called()
         mgr._agent.register_memory.assert_not_called()
         assert [descriptor.name for descriptor in mgr.tensor_descriptors] == [
             "empty"
@@ -827,7 +868,7 @@ class TestHostMemoryRegistration:
         gpu = self._gpu_stand_in()
         host = torch.zeros(2, dtype=torch.float32)
         mgr = self._make_manager()
-        mgr._find_cuda_allocations = MagicMock(return_value=[(gpu.data_ptr(), 16)])
+        mgr._find_device_allocations = MagicMock(return_value=[(gpu.data_ptr(), 16)])
 
         assert mgr.register_tensors({"gpu": gpu, "host": host}) == b"metadata"
 
@@ -1761,3 +1802,79 @@ class TestReceiveOutcomeLabelsAtTheCallSite:
 
         assert spy.errors == ["status_error"]
         assert spy.receives == []
+
+
+class _FakeHipRuntime:
+    """Stand-in for the HIP runtime's hipMemGetAddressRange over fixed allocations."""
+
+    def __init__(self, allocations):
+        self.allocations = allocations
+        self.queries = 0
+
+    def hipMemGetAddressRange(self, base_ptr, size_ptr, addr):
+        self.queries += 1
+        for base, size in self.allocations:
+            if base <= addr.value < base + size:
+                base_ptr._obj.value = base
+                size_ptr._obj.value = size
+                return 0
+        return 1
+
+
+class TestRocmPoolRegistration:
+    """Pool registration on ROCm: the same flow, with allocations from HIP."""
+
+    def _make_manager(self) -> NixlTransferManager:
+        mgr = NixlTransferManager(
+            agent_name="test", device_id=0, accelerator_backend=RocmAcceleratorBackend()
+        )
+        mgr._agent = MagicMock()
+        mgr._agent.get_agent_metadata.return_value = b"metadata"
+        return mgr
+
+    @staticmethod
+    def _hip_tensors(count: int):
+        backing = torch.zeros(4 * count, dtype=torch.float32)
+        tensors = {}
+        for i in range(count):
+            view = MagicMock(wraps=backing[4 * i : 4 * (i + 1)])
+            view.is_cuda = True
+            tensors[f"w{i}"] = view
+        return backing, tensors
+
+    def test_registers_each_hip_allocation_once_as_vram(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "1")
+        backing, tensors = self._hip_tensors(3)
+        base, size = backing.data_ptr(), backing.numel() * backing.element_size()
+        runtime = _FakeHipRuntime([(base, size)])
+        monkeypatch.setattr(rocm, "_hip_runtime", lambda: runtime)
+
+        mgr = self._make_manager()
+        assert mgr.register_tensors(tensors) == b"metadata"
+
+        assert runtime.queries == 3
+        mgr._agent.register_memory.assert_called_once_with(
+            [(base, size, 0, "")],
+            mem_type=NIXL_ACCELERATOR_MEM_TYPE,
+            backends=["UCX"],
+        )
+        assert [d.name for d in mgr.tensor_descriptors] == ["w0", "w1", "w2"]
+        assert {d.mem_type for d in mgr.tensor_descriptors} == {
+            p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
+        }
+
+    def test_falls_back_to_per_tensor_without_a_hip_runtime(self, monkeypatch):
+        monkeypatch.setenv("MX_POOL_REG", "1")
+        monkeypatch.setattr(rocm, "_hip_runtime", lambda: None)
+        _, tensors = self._hip_tensors(2)
+
+        mgr = self._make_manager()
+        mgr._find_device_allocations = MagicMock(
+            side_effect=AssertionError("pool discovery should not run")
+        )
+        assert mgr.register_tensors(tensors) == b"metadata"
+
+        mgr._find_device_allocations.assert_not_called()
+        mgr._agent.register_memory.assert_called_once()
+        registered = mgr._agent.register_memory.call_args.args[0]
+        assert list(registered) == list(tensors.values())

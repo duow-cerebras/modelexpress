@@ -75,6 +75,9 @@ class XpuAcceleratorBackend:
             return p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         raise ValueError(f"Cannot register a tensor on {tensor.device} for transfer")
 
+    def allocation_range(self, addr: int) -> tuple[int, int]:
+        raise RuntimeError("xpu does not support allocation queries for pool registration")
+
     def supports_rdma_p2p(self) -> bool:
         return True
 
