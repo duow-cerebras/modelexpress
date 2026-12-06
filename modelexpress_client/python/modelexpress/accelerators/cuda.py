@@ -57,6 +57,14 @@ class CudaAcceleratorBackend:
             return p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         raise ValueError(f"Cannot register a tensor on {tensor.device} for transfer")
 
+    def allocation_range(self, addr: int) -> tuple[int, int]:
+        from cuda.bindings import driver as cuda_driver
+
+        err, base, size = cuda_driver.cuMemGetAddressRange(addr)
+        if err != cuda_driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuMemGetAddressRange failed ({err.name}) at 0x{addr:x}")
+        return int(base), int(size)
+
     def supports_rdma_p2p(self) -> bool:
         return True
 

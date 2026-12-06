@@ -30,6 +30,7 @@ class MockAcceleratorBackend:
     vmm: bool = False
     gds: bool = False
     classic_alloc_pool: bool = False
+    allocations: list[tuple[int, int]] = field(default_factory=list)
     set_device_calls: list[int] = field(default_factory=list)
     synchronize_calls: list[int | None] = field(default_factory=list)
     empty_cache_calls: int = 0
@@ -60,6 +61,12 @@ class MockAcceleratorBackend:
         if tensor.device.type == "cpu":
             return p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
         raise ValueError(f"Cannot register a tensor on {tensor.device} for transfer")
+
+    def allocation_range(self, addr: int) -> tuple[int, int]:
+        for base, size in self.allocations:
+            if base <= addr < base + size:
+                return base, size
+        raise RuntimeError(f"mock allocation query: no allocation at 0x{addr:x}")
 
     def supports_rdma_p2p(self) -> bool:
         return self.rdma_p2p

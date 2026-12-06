@@ -9,15 +9,23 @@ import torch
 
 from .base import NIXL_ACCELERATOR_MEM_TYPE, AcceleratorBackend
 from .cuda import CudaAcceleratorBackend
+from .rocm import RocmAcceleratorBackend
 from .xpu import XpuAcceleratorBackend
 
 __all__ = [
     "NIXL_ACCELERATOR_MEM_TYPE",
     "AcceleratorBackend",
     "CudaAcceleratorBackend",
+    "RocmAcceleratorBackend",
     "XpuAcceleratorBackend",
     "accelerator_backend_for",
+    "default_accelerator_backend",
 ]
+
+
+def _is_torch_rocm_build() -> bool:
+    """Whether PyTorch was built for ROCm, where HIP devices use the ``cuda`` type."""
+    return bool(getattr(torch.version, "hip", None))
 
 
 def _is_torch_xpu_available() -> bool:
@@ -41,11 +49,14 @@ def _supported_device_types() -> str:
 def accelerator_backend_for(device: torch.device | str) -> AcceleratorBackend:
     """Return the backend implementation for ``device``.
 
-    CUDA is always selectable. XPU is selectable when torch exposes an
-    available ``torch.xpu`` runtime.
+    The ``cuda`` device type is always selectable: it maps to ROCm on a ROCm
+    build of PyTorch and to CUDA otherwise. XPU is selectable when torch
+    exposes an available ``torch.xpu`` runtime.
     """
     torch_device = torch.device(device)
     if torch_device.type == "cuda":
+        if _is_torch_rocm_build():
+            return RocmAcceleratorBackend()
         return CudaAcceleratorBackend()
     if torch_device.type == "xpu":
         if _is_torch_xpu_available():
@@ -59,3 +70,9 @@ def accelerator_backend_for(device: torch.device | str) -> AcceleratorBackend:
         "Unsupported accelerator backend for torch device "
         f"{torch_device!s}; supported device types: {_supported_device_types()}"
     )
+
+
+def default_accelerator_backend() -> AcceleratorBackend:
+    """Return the backend for torch's ``cuda`` device type: ROCm on a ROCm
+    build of PyTorch, CUDA otherwise. For callers that are not given a device."""
+    return accelerator_backend_for("cuda")

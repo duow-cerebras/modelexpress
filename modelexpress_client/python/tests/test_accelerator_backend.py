@@ -15,9 +15,13 @@ import torch
 from modelexpress import p2p_pb2
 from modelexpress.accelerators import (
     CudaAcceleratorBackend,
+    RocmAcceleratorBackend,
     XpuAcceleratorBackend,
     accelerator_backend_for,
+    default_accelerator_backend,
+    rocm,
 )
+from modelexpress.metadata.payload import accelerators_compatible
 from modelexpress.adapter import EngineAdapter
 from modelexpress.load_strategy.context import LoadResult
 from modelexpress.nixl_transfer import NixlTransferManager
@@ -91,7 +95,8 @@ class TestCudaAcceleratorBackend:
         with pytest.raises(ValueError, match="meta"):
             backend.tensor_mem_type(torch.empty(1, device="meta"))
 
-    def test_accelerator_backend_for_cuda(self):
+    def test_accelerator_backend_for_cuda(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
         assert isinstance(
             accelerator_backend_for(torch.device("cuda:0")),
             CudaAcceleratorBackend,
@@ -100,6 +105,253 @@ class TestCudaAcceleratorBackend:
     def test_accelerator_backend_for_rejects_unsupported_device(self):
         with pytest.raises(ValueError, match="supported device types"):
             accelerator_backend_for(torch.device("cpu"))
+
+
+class _FakeHipRuntime:
+    """Stand-in for the HIP runtime library.
+
+    ``hipMemGetAddressRange`` resolves an address against a list of
+    allocations and writes through its two pointer arguments the way the
+    runtime does, so the backend's ctypes marshalling runs for real.
+    """
+
+    _ERROR_NAMES = {1: b"hipErrorInvalidValue", 101: b"hipErrorInvalidDevice"}
+
+    def __init__(self, allocations, error=0):
+        self.allocations = list(allocations)
+        self.error = error
+        self.queries = []
+
+    def hipMemGetAddressRange(self, base_ptr, size_ptr, addr):
+        self.queries.append(addr.value)
+        if self.error:
+            return self.error
+        for base, size in self.allocations:
+            if base <= addr.value < base + size:
+                base_ptr._obj.value = base
+                size_ptr._obj.value = size
+                return 0
+        return 1
+
+    def hipGetErrorName(self, code):
+        return self._ERROR_NAMES.get(code)
+
+
+@pytest.fixture
+def fake_hip(monkeypatch):
+    def install(allocations=(), error=0):
+        runtime = _FakeHipRuntime(allocations, error)
+        monkeypatch.setattr(rocm, "_hip_runtime", lambda: runtime)
+        return runtime
+
+    return install
+
+
+class TestRocmAcceleratorBackend:
+    def test_rocm_backend_uses_cuda_device_type_and_hip_capabilities(self, fake_hip):
+        fake_hip()
+        backend = RocmAcceleratorBackend()
+
+        assert backend.name == "rocm"
+        assert backend.torch_device_type == "cuda"
+        assert backend.nixl_mem_type == "VRAM"
+        assert backend.supports_rdma_p2p() is True
+        assert backend.supports_pool_reg() is True
+        assert backend.supports_vmm() is False
+        assert backend.supports_gds() is False
+        assert backend.requires_classic_alloc_pool() is False
+
+    def test_rocm_backend_without_hip_runtime_disables_pool_registration(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(rocm, "_hip_runtime", lambda: None)
+        backend = RocmAcceleratorBackend()
+
+        assert backend.supports_pool_reg() is False
+        with pytest.raises(RuntimeError, match="no HIP runtime found"):
+            backend.allocation_range(0x1000)
+
+    def test_rocm_backend_delegates_torch_calls(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            torch.cuda, "set_device", lambda device_id: calls.append(("set", device_id))
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 5)
+        monkeypatch.setattr(
+            torch.cuda,
+            "synchronize",
+            lambda device_id=None: calls.append(("sync", device_id)),
+        )
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(("empty", None)))
+
+        backend = RocmAcceleratorBackend()
+        backend.set_device(4)
+        assert backend.current_device() == 5
+        backend.synchronize(4)
+        backend.synchronize()
+        backend.empty_cache()
+
+        assert calls == [("set", 4), ("sync", 4), ("sync", None), ("empty", None)]
+
+    def test_rocm_backend_classifies_tensors_like_torch_cuda(self):
+        backend = RocmAcceleratorBackend()
+
+        class FakeHipTensor:
+            is_cuda = True
+
+        assert backend.is_accel_tensor(torch.zeros(1)) is False
+        assert backend.is_accel_tensor(FakeHipTensor()) is True
+        assert backend.tensor_mem_type(FakeHipTensor()) == p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
+        assert backend.tensor_mem_type(torch.zeros(1)) == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
+        with pytest.raises(ValueError, match="Cannot register"):
+            backend.tensor_mem_type(torch.empty(1, device="meta"))
+        assert backend.torch_device(1) == torch.device("cuda", 1)
+
+    def test_allocation_range_returns_the_containing_allocation(self, fake_hip):
+        runtime = fake_hip([(0x1000, 0x1000), (0x4000, 0x2000)])
+        backend = RocmAcceleratorBackend()
+
+        assert backend.allocation_range(0x1100) == (0x1000, 0x1000)
+        assert backend.allocation_range(0x5fff) == (0x4000, 0x2000)
+        assert runtime.queries == [0x1100, 0x5FFF]
+
+    def test_allocation_range_reports_the_hip_error_name(self, fake_hip):
+        fake_hip([])
+
+        with pytest.raises(
+            RuntimeError,
+            match=r"hipMemGetAddressRange failed \(hipErrorInvalidValue\) at 0x1100",
+        ):
+            RocmAcceleratorBackend().allocation_range(0x1100)
+
+    def test_allocation_range_reports_an_unnamed_hip_error_by_code(self, fake_hip):
+        fake_hip([], error=999)
+
+        with pytest.raises(RuntimeError, match=r"\(hipError 999\)"):
+            RocmAcceleratorBackend().allocation_range(0x1100)
+
+
+class TestHipRuntimeDiscovery:
+    def test_mapped_hip_libraries_reads_the_process_map(self, tmp_path):
+        maps = tmp_path / "maps"
+        maps.write_text(
+            "7f00-7f10 r--p 00000000 103:02 11 /opt/rocm-7.0.0/lib/libamdhip64.so.7.0.0\n"
+            "7f10-7f20 r-xp 00010000 103:02 11 /opt/rocm-7.0.0/lib/libamdhip64.so.7.0.0\n"
+            "7f20-7f30 r-xp 00000000 103:02 12 /usr/lib/python3/torch/lib/libtorch_hip.so\n"
+            "7f30-7f40 rw-p 00000000 00:00 0\n"
+        )
+
+        assert rocm._mapped_hip_libraries(str(maps)) == [
+            "/opt/rocm-7.0.0/lib/libamdhip64.so.7.0.0"
+        ]
+
+    def test_mapped_hip_libraries_is_empty_without_a_process_map(self, tmp_path):
+        assert rocm._mapped_hip_libraries(str(tmp_path / "missing")) == []
+
+    def test_candidates_prefer_the_runtime_pytorch_loaded(self, monkeypatch):
+        loaded = "/opt/rocm-7.0.0/lib/libamdhip64.so.7.0.0"
+        monkeypatch.setattr(rocm, "_mapped_hip_libraries", lambda: [loaded])
+        monkeypatch.setattr(rocm.ctypes.util, "find_library", lambda name: "libamdhip64.so.7")
+        monkeypatch.setenv("ROCM_PATH", "/opt/rocm-7.1.0")
+
+        assert rocm._hip_library_candidates() == [
+            loaded,
+            "libamdhip64.so.7",
+            "/opt/rocm-7.1.0/lib/libamdhip64.so",
+        ]
+
+    def test_hip_runtime_skips_libraries_without_the_symbol(self, monkeypatch):
+        def address_range(*args):
+            return 0
+
+        libraries = {
+            "no-symbol": SimpleNamespace(),
+            "hip": SimpleNamespace(hipMemGetAddressRange=address_range),
+        }
+
+        def load(name):
+            if name not in libraries:
+                raise OSError(f"cannot open {name}")
+            return libraries[name]
+
+        monkeypatch.setattr(
+            rocm, "_hip_library_candidates", lambda: ["missing", "no-symbol", "hip"]
+        )
+        monkeypatch.setattr(rocm.ctypes, "CDLL", load)
+        rocm._hip_runtime.cache_clear()
+        try:
+            assert rocm._hip_runtime() is libraries["hip"]
+            assert address_range.restype is rocm.ctypes.c_int
+        finally:
+            rocm._hip_runtime.cache_clear()
+
+    def test_hip_runtime_is_none_when_nothing_loads(self, monkeypatch):
+        monkeypatch.setattr(rocm, "_hip_library_candidates", lambda: ["missing"])
+
+        def load(name):
+            raise OSError(f"cannot open {name}")
+
+        monkeypatch.setattr(rocm.ctypes, "CDLL", load)
+        rocm._hip_runtime.cache_clear()
+        try:
+            assert rocm._hip_runtime() is None
+        finally:
+            rocm._hip_runtime.cache_clear()
+
+
+class TestAcceleratorSelection:
+    def test_cuda_device_type_selects_rocm_on_a_rocm_build(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", "7.15.26333", raising=False)
+
+        assert isinstance(accelerator_backend_for("cuda:0"), RocmAcceleratorBackend)
+        assert isinstance(default_accelerator_backend(), RocmAcceleratorBackend)
+
+    def test_cuda_device_type_selects_cuda_otherwise(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
+
+        assert isinstance(accelerator_backend_for("cuda:0"), CudaAcceleratorBackend)
+        assert isinstance(default_accelerator_backend(), CudaAcceleratorBackend)
+
+    def test_nixl_manager_defaults_to_the_backend_for_the_torch_build(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", "7.15.26333", raising=False)
+        assert isinstance(
+            NixlTransferManager("rocm-agent", 0).accelerator_backend,
+            RocmAcceleratorBackend,
+        )
+
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
+        assert isinstance(
+            NixlTransferManager("cuda-agent", 0).accelerator_backend,
+            CudaAcceleratorBackend,
+        )
+
+    def test_rocm_workers_transfer_only_with_rocm_workers(self):
+        weights = p2p_pb2.MX_SOURCE_TYPE_WEIGHTS
+
+        assert accelerators_compatible(
+            "rocm", "rocm", mx_source_type=weights, quantization="mxfp4", dtype="bfloat16",
+            defer_unknown=False,
+        )
+        for target, source in (("rocm", "cuda"), ("cuda", "rocm"), ("rocm", "xpu")):
+            assert not accelerators_compatible(
+                target, source, mx_source_type=weights, quantization="", dtype="bfloat16",
+                defer_unknown=False,
+            )
+
+    def test_rocm_registered_buffers_need_no_classic_pool(self, fake_hip):
+        from modelexpress_rl.refit.reshard import cuda_pool
+        from modelexpress_rl.refit.reshard.alloc_scope import (
+            registered_buffer_alloc_scope,
+        )
+
+        fake_hip()
+        with patch.object(
+            cuda_pool,
+            "_get_pool",
+            side_effect=AssertionError("classic pool should not be built"),
+        ):
+            with registered_buffer_alloc_scope(RocmAcceleratorBackend()):
+                pass
 
 
 class TestXpuAcceleratorBackend:
@@ -250,7 +502,7 @@ class TestAcceleratorCapabilityGates:
 
         with patch.object(
             NixlTransferManager,
-            "_find_cuda_allocations",
+            "_find_device_allocations",
             side_effect=AssertionError("pool discovery should not run"),
         ):
             assert mgr.register_tensors({"w": tensor}) == b"metadata"

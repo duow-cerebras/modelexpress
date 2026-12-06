@@ -63,6 +63,16 @@ class AcceleratorBackend(Protocol):
         """
         ...
 
+    def allocation_range(self, addr: int) -> tuple[int, int]:
+        """Return ``(base, size)`` of the device allocation containing ``addr``.
+
+        Pool registration registers each allocation once instead of each
+        tensor, and calls this only on a backend whose ``supports_pool_reg()``
+        is True. Raises ``RuntimeError`` when the runtime cannot resolve
+        ``addr``.
+        """
+        ...
+
     def supports_rdma_p2p(self) -> bool:
         """Return whether this backend supports NIXL RDMA P2P transfers."""
         ...
