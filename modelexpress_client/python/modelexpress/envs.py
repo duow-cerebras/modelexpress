@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     NIXL_UCX_TLS: Optional[str]
     UCX_TLS: Optional[str]
     UCX_NET_DEVICES: Optional[str]
+    ROCM_PATH: Optional[str]
     UCX_MEM_EVENTS: Optional[str]
     MX_UCX_DISABLE_MEM_EVENTS: bool
     MX_RDMA_NIC_PIN: str
@@ -335,6 +336,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "NIXL_UCX_TLS": lambda: os.environ.get("NIXL_UCX_TLS"),
     "UCX_TLS": lambda: os.environ.get("UCX_TLS"),
     "UCX_NET_DEVICES": lambda: os.environ.get("UCX_NET_DEVICES"),
+    "ROCM_PATH": lambda: os.environ.get("ROCM_PATH"),
     "UCX_MEM_EVENTS": lambda: os.environ.get("UCX_MEM_EVENTS"),
     "MX_UCX_DISABLE_MEM_EVENTS": lambda: _env_bool("MX_UCX_DISABLE_MEM_EVENTS", False),
     "MX_RDMA_NIC_PIN": lambda: os.environ.get("MX_RDMA_NIC_PIN", "").strip(),

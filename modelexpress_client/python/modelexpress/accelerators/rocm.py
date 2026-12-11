@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .. import p2p_pb2
+from .. import envs, p2p_pb2
 from .base import NIXL_ACCELERATOR_MEM_TYPE
 
 logger = logging.getLogger("modelexpress.accelerators.rocm")
@@ -69,7 +69,7 @@ def _found_hip_library() -> str | None:
 
 def _rocm_path() -> str:
     """``ROCM_PATH`` when it is an absolute path, else ``/opt/rocm``."""
-    rocm_path = os.environ.get("ROCM_PATH", "")
+    rocm_path = envs.ROCM_PATH or ""
     return rocm_path if os.path.isabs(rocm_path) else _DEFAULT_ROCM_PATH
 
 

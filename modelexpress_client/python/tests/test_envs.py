@@ -182,6 +182,10 @@ def test_raw_optional_passthrough(monkeypatch, tmp_path):
     sglang_cache_root = tmp_path / "sglang-cache"
     monkeypatch.setenv("SGLANG_CACHE_DIR", str(sglang_cache_root))
     assert envs.SGLANG_CACHE_DIR == str(sglang_cache_root)
+    monkeypatch.delenv("ROCM_PATH", raising=False)
+    assert envs.ROCM_PATH is None
+    monkeypatch.setenv("ROCM_PATH", "/opt/rocm-7.1.0")
+    assert envs.ROCM_PATH == "/opt/rocm-7.1.0"
 
 
 def test_is_set(monkeypatch):
