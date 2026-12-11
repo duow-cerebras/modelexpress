@@ -22,6 +22,7 @@ import grpc
 import torch
 
 from .. import p2p_pb2
+from ..accelerators import default_accelerator_backend
 from ..metrics import metrics as install_metrics
 from ..nixl_transfer import NIXL_DRAM_MEM_TYPE, NixlTransferManager
 from ..topology import (
@@ -482,9 +483,16 @@ def publish_artifact_source(
     node_rank: int = 0,
     max_inflight_chunks: int = _DEFAULT_MAX_INFLIGHT_CHUNKS,
     host: str | None = None,
-    accelerator: str = "cuda",
+    accelerator: str | None = None,
 ) -> PublishedArtifactSource:
-    """Publish a prepared artifact source to the MX server for discovery."""
+    """Publish a prepared artifact source to the MX server for discovery.
+
+    ``accelerator`` defaults to the family of the backend for torch's
+    ``cuda`` device type: ``rocm`` on a ROCm build of PyTorch, ``cuda``
+    otherwise.
+    """
+    if accelerator is None:
+        accelerator = default_accelerator_backend().name
     if identity.mx_source_type != transfer.mx_source_type:
         raise ValueError(
             "artifact identity mx_source_type does not match transfer "

@@ -15,11 +15,14 @@ import torch
 from modelexpress import p2p_pb2
 from modelexpress.accelerators import (
     CudaAcceleratorBackend,
+    RocmAcceleratorBackend,
     XpuAcceleratorBackend,
     accelerator_backend_for,
+    default_accelerator_backend,
 )
 from modelexpress.adapter import EngineAdapter
 from modelexpress.load_strategy.context import LoadResult
+from modelexpress.metadata.payload import accelerators_compatible
 from modelexpress.nixl_transfer import NixlTransferManager
 from modelexpress.types import TensorDescriptor
 
@@ -91,7 +94,8 @@ class TestCudaAcceleratorBackend:
         with pytest.raises(ValueError, match="meta"):
             backend.tensor_mem_type(torch.empty(1, device="meta"))
 
-    def test_accelerator_backend_for_cuda(self):
+    def test_accelerator_backend_for_cuda(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
         assert isinstance(
             accelerator_backend_for(torch.device("cuda:0")),
             CudaAcceleratorBackend,
@@ -100,6 +104,133 @@ class TestCudaAcceleratorBackend:
     def test_accelerator_backend_for_rejects_unsupported_device(self):
         with pytest.raises(ValueError, match="supported device types"):
             accelerator_backend_for(torch.device("cpu"))
+
+
+class TestRocmAcceleratorBackend:
+    def test_rocm_backend_uses_cuda_device_type_and_disables_cuda_fast_paths(self):
+        backend = RocmAcceleratorBackend()
+
+        assert backend.name == "rocm"
+        assert backend.torch_device_type == "cuda"
+        assert backend.nixl_mem_type == "VRAM"
+        assert backend.supports_rdma_p2p() is True
+        assert backend.supports_pool_reg() is False
+        assert backend.supports_vmm() is False
+        assert backend.supports_gds() is False
+        assert backend.requires_classic_alloc_pool() is False
+
+    def test_rocm_backend_delegates_torch_calls(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            torch.cuda, "set_device", lambda device_id: calls.append(("set", device_id))
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 5)
+        monkeypatch.setattr(
+            torch.cuda,
+            "synchronize",
+            lambda device_id=None: calls.append(("sync", device_id)),
+        )
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(("empty", None)))
+
+        backend = RocmAcceleratorBackend()
+        backend.set_device(4)
+        assert backend.current_device() == 5
+        backend.synchronize(4)
+        backend.synchronize()
+        backend.empty_cache()
+
+        assert calls == [("set", 4), ("sync", 4), ("sync", None), ("empty", None)]
+
+    def test_rocm_backend_classifies_tensors_by_the_cuda_device_type(self):
+        backend = RocmAcceleratorBackend()
+        hip_tensor = SimpleNamespace(device=torch.device("cuda", 0))
+
+        assert backend.is_accel_tensor(torch.zeros(1)) is False
+        assert backend.is_accel_tensor(hip_tensor) is True
+        assert backend.tensor_mem_type(hip_tensor) == p2p_pb2.TENSOR_MEMORY_TYPE_VRAM
+        assert backend.tensor_mem_type(torch.zeros(1)) == p2p_pb2.TENSOR_MEMORY_TYPE_DRAM
+        with pytest.raises(ValueError, match="Cannot register"):
+            backend.tensor_mem_type(torch.empty(1, device="meta"))
+        assert backend.torch_device(1) == torch.device("cuda", 1)
+
+
+class TestAcceleratorSelection:
+    def test_cuda_device_type_selects_rocm_on_a_rocm_build(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", "7.15.26333", raising=False)
+
+        assert isinstance(accelerator_backend_for("cuda:0"), RocmAcceleratorBackend)
+        assert isinstance(default_accelerator_backend(), RocmAcceleratorBackend)
+
+    def test_cuda_device_type_selects_cuda_otherwise(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
+
+        assert isinstance(accelerator_backend_for("cuda:0"), CudaAcceleratorBackend)
+        assert isinstance(default_accelerator_backend(), CudaAcceleratorBackend)
+
+    def test_load_context_defaults_to_the_backend_for_the_torch_build(
+        self, monkeypatch
+    ):
+        from modelexpress.load_strategy import LoadContext
+
+        def context() -> LoadContext:
+            return LoadContext(
+                model_config=MagicMock(),
+                load_config=MagicMock(),
+                target_device=torch.device("cpu"),
+                global_rank=0,
+                worker_rank=0,
+                local_rank=0,
+                device_id=0,
+                identity=p2p_pb2.SourceIdentity(model_name="m"),
+                mx_client=MagicMock(),
+                worker_id="w",
+            )
+
+        monkeypatch.setattr(torch.version, "hip", "7.15.26333", raising=False)
+        assert isinstance(context().accelerator_backend, RocmAcceleratorBackend)
+
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
+        assert isinstance(context().accelerator_backend, CudaAcceleratorBackend)
+
+    def test_nixl_manager_defaults_to_the_backend_for_the_torch_build(self, monkeypatch):
+        monkeypatch.setattr(torch.version, "hip", "7.15.26333", raising=False)
+        assert isinstance(
+            NixlTransferManager("rocm-agent", 0).accelerator_backend,
+            RocmAcceleratorBackend,
+        )
+
+        monkeypatch.setattr(torch.version, "hip", None, raising=False)
+        assert isinstance(
+            NixlTransferManager("cuda-agent", 0).accelerator_backend,
+            CudaAcceleratorBackend,
+        )
+
+    def test_rocm_workers_transfer_only_with_rocm_workers(self):
+        weights = p2p_pb2.MX_SOURCE_TYPE_WEIGHTS
+
+        assert accelerators_compatible(
+            "rocm", "rocm", mx_source_type=weights, quantization="mxfp4", dtype="bfloat16",
+            defer_unknown=False,
+        )
+        for target, source in (("rocm", "cuda"), ("cuda", "rocm"), ("rocm", "xpu")):
+            assert not accelerators_compatible(
+                target, source, mx_source_type=weights, quantization="", dtype="bfloat16",
+                defer_unknown=False,
+            )
+
+    def test_rocm_registered_buffers_need_no_classic_pool(self):
+        from modelexpress_rl.refit.reshard import cuda_pool
+        from modelexpress_rl.refit.reshard.alloc_scope import (
+            registered_buffer_alloc_scope,
+        )
+
+        with patch.object(
+            cuda_pool,
+            "_get_pool",
+            side_effect=AssertionError("classic pool should not be built"),
+        ):
+            with registered_buffer_alloc_scope(RocmAcceleratorBackend()):
+                pass
 
 
 class TestXpuAcceleratorBackend:

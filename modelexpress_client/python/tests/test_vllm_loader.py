@@ -3274,6 +3274,29 @@ class TestPublishMetadataAndReady:
         assert call_args.args[1].accelerator == "cuda"
         assert call_args.args[2] == "inst-uuid"
 
+    def test_publishes_the_backend_accelerator_family_by_default(self):
+        from modelexpress.accelerators import RocmAcceleratorBackend
+        from modelexpress.metadata.publish import publish_metadata_and_ready
+
+        mx_client = MagicMock()
+        nixl_manager = MagicMock()
+        nixl_manager.nixl_metadata = b"nixl-data"
+        with patch.dict(os.environ, {"MX_P2P_METADATA": "0"}), \
+             patch("modelexpress.metadata.publish.PublisherThread") as publisher_cls:
+            publish_metadata_and_ready(
+                mx_client,
+                nixl_manager,
+                {},
+                worker_rank=0,
+                device_id=0,
+                identity=_make_identity("my-model"),
+                worker_id="inst-uuid",
+                accelerator_backend=RocmAcceleratorBackend(),
+            )
+            publisher_cls.call_args.kwargs["publish_fn"]()
+
+        assert mx_client.publish_metadata.call_args.args[1].accelerator == "rocm"
+
     def test_full_manifest_publish_dual_writes_tensor_fields(self):
         """On the full tensor-manifest publish path (MX_P2P_METADATA=0, source
         embeds the full manifest in the published WorkerMetadata), both the
