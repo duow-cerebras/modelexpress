@@ -98,7 +98,7 @@ def publish_metadata_and_ready(
     device_id: int,
     identity: "p2p_pb2.SourceIdentity",
     worker_id: str,
-    accelerator: str = "cuda",
+    accelerator: str | None = None,
     ready_fn: Callable[[], bool] | None = None,
     publication_namespace: str = "",
     port_offset: int = 0,
@@ -110,17 +110,21 @@ def publish_metadata_and_ready(
     When ``ready_fn`` is provided, metadata remains undiscoverable until the
     engine has completed initialization and the callback returns ``True``.
     Without ``accelerator_backend``, tensors are classified by the backend of
-    ``nixl_manager``, which registered them.
+    ``nixl_manager``, which registered them. ``accelerator``, the published
+    accelerator family, defaults to the name of the classifying backend.
     """
     logger.info(
         f"[Worker {worker_rank}] Preparing {len(tensors)} tensors for model '{identity.model_name}'"
     )
 
+    backend = accelerator_backend or nixl_manager.accelerator_backend
+    if accelerator is None:
+        accelerator = backend.name
     tensor_protos = build_tensor_protos(
         tensors,
         device_id,
         worker_rank,
-        accelerator_backend=accelerator_backend or nixl_manager.accelerator_backend,
+        accelerator_backend=backend,
     )
     device_key = publication_key(device_id, publication_namespace)
     worker_key = publication_key(worker_rank, publication_namespace)

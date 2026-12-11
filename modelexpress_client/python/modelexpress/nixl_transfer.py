@@ -34,7 +34,7 @@ from .metrics import metrics as transfer_metrics
 from ._nixl import load_nixl_api
 from .accelerators import (
     AcceleratorBackend,
-    CudaAcceleratorBackend,
+    default_accelerator_backend,
 )
 from .types import ManifestMismatchError, TensorDescriptor
 
@@ -218,7 +218,7 @@ class NixlTransferManager:
         self._agent_name = agent_name
         self._device_id = device_id
         self._listen_port = listen_port
-        self._accelerator_backend = accelerator_backend or CudaAcceleratorBackend()
+        self._accelerator_backend = accelerator_backend or default_accelerator_backend()
 
         self._backend = _resolve_nixl_backend()
         self._backends = [self._backend]

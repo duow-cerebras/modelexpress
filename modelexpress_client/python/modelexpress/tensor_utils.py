@@ -14,7 +14,7 @@ from typing import cast
 import torch
 import torch.nn as nn
 
-from .accelerators import AcceleratorBackend, CudaAcceleratorBackend
+from .accelerators import AcceleratorBackend, default_accelerator_backend
 
 logger = logging.getLogger("modelexpress.tensor_utils")
 
@@ -22,7 +22,7 @@ logger = logging.getLogger("modelexpress.tensor_utils")
 def _resolve_accelerator_backend(
     accelerator_backend: AcceleratorBackend | None,
 ) -> AcceleratorBackend:
-    return accelerator_backend or CudaAcceleratorBackend()
+    return accelerator_backend or default_accelerator_backend()
 
 
 # Bounds the int64 scratch per chunk to 8x this many bytes.

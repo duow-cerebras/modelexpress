@@ -13,7 +13,7 @@ import torch
 from torch import nn
 
 from .. import p2p_pb2
-from ..accelerators import AcceleratorBackend, CudaAcceleratorBackend
+from ..accelerators import AcceleratorBackend, default_accelerator_backend
 from ..client import MxClientBase
 
 if TYPE_CHECKING:
@@ -88,7 +88,7 @@ class LoadContext:
     head_addr: str | None = None
     adapter: EngineAdapter | None = None
     accelerator_backend: AcceleratorBackend = field(
-        default_factory=CudaAcceleratorBackend
+        default_factory=default_accelerator_backend
     )
     # "main" for the primary load; "draft" for a speculative model load.
     p2p_role: str = "main"

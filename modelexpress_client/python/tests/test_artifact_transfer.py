@@ -1342,6 +1342,42 @@ def test_publish_artifact_source_registers_mx_discovery_metadata(tmp_path, monke
 
 
 @pytest.mark.parametrize(
+    ("hip", "accelerator"), [("7.15.26333", "rocm"), (None, "cuda")]
+)
+def test_publish_artifact_source_defaults_to_the_torch_build_family(
+    tmp_path, monkeypatch, hip, accelerator
+):
+    monkeypatch.delenv("MX_P2P_TOPOLOGY_DOMAIN", raising=False)
+    monkeypatch.setattr(torch.version, "hip", hip, raising=False)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "kernel.bin").write_bytes(b"compiled-cache")
+    transfer = torch_compile_cache_artifact_transfer(
+        source, tmp_path / "target", tmp_path / "bundle", chunk_size=8
+    )
+    bundle = transfer.prepare_source()
+    identity = p2p_pb2.SourceIdentity(
+        mx_source_type=p2p_pb2.MX_SOURCE_TYPE_TORCH_COMPILE_CACHE,
+        model_name="test/model",
+    )
+    mx_client = _FakeMxClient(mx_source_id="server-artifact-source-id")
+
+    published = publish_artifact_source(
+        mx_client,
+        transfer,
+        bundle,
+        identity,
+        _FakeSourceNixlManager(listen_port=7010),
+        worker_id="source-worker-0",
+        worker_grpc_server=_FakeWorkerGrpcServer(),
+        host="127.0.0.1",
+    )
+    published.stop()
+
+    assert mx_client.published_worker.accelerator == accelerator
+
+
+@pytest.mark.parametrize(
     "topology,snapshot,error",
     [
         pytest.param({}, {}, "topology is unknown", id="unknown"),
