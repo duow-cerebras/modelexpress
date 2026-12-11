@@ -800,6 +800,17 @@ transfers warn on source-only names and continue.
 
 Future work may validate specific quantized CUDA/XPU combinations on hardware. If a specific pair is proven inference-correct after RDMA, ModelExpress may add an explicit allowlist for that quantization/layout pair. ModelExpress does not currently dequantize, requantize, or convert post-processed tensor layouts during transfer. See the accelerator-compatibility rule in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
+### AMD GPUs (ROCm)
+
+PyTorch's ROCm build exposes HIP devices through the `cuda` device type, and on such a build ModelExpress selects `RocmAcceleratorBackend` for it. Workers report their accelerator family as `rocm`.
+
+- **NIXL package.** The client imports the NIXL package built for PyTorch's ROCm release, `nixl_rocm<X>_<Y>` (for example `nixl_rocm7_0` under a PyTorch `+rocm7.0` build), then the legacy unversioned `nixl_rocm`. A package built for another ROCm release is not a substitute: the client logs a warning naming it and does not import it. When PyTorch's version carries no ROCm release, the client tries every installed `nixl_rocm<X>_<Y>`, newest first, then `nixl_rocm`. On a ROCm build it never imports the `nixl` meta package or a CUDA NIXL wheel: the meta package can select a CUDA wheel, or fail, when cuda-python is loaded, which PyTorch's ROCm build does when cuda-python is installed.
+- **Not available:** pool registration (`MX_POOL_REG`), the VMM arena (`MX_VMM_ARENA`) and GPUDirect Storage loading, which use the CUDA driver and cuFile. Their capability gates are off on ROCm, so the worker registers each tensor and the loader skips the others.
+- **Expandable segments.** ROCm has no classic allocation pool to keep RL refit staging buffers in one allocation (see the [RL architecture](rl/ARCHITECTURE.md)). Keep PyTorch's `expandable_segments:True` allocator setting off on ROCm workers that receive refits.
+- **Compatibility.** `rocm` workers transfer weights only with other `rocm` workers; `rocm` is not in `HETEROGENEOUS_NIXL_WEIGHT_PAIRS`. ModelExpress versions without the ROCm backend reported ROCm workers as `cuda`, so during an upgrade, upgraded targets do not pull from sources still on the old version and fall through to the next load strategy.
+- **RoCE NIC selection in containers.** A Kubernetes RDMA device plugin can expose every host HCA to a pod while only the HCAs behind the pod's own network interfaces have GIDs in its network namespace, and UCX fails to open the others. Set `UCX_NET_DEVICES` to the pod's own HCA (for example `mlx5_7:1`).
+- **Pods on the same host.** UCX prefers GPU IPC (`rocm_ipc`) and host shared memory for peers on the same host, which separate pods cannot share. Set `NIXL_UCX_TLS=^rocm_ipc,cma,posix,sysv,xpmem,knem` to exclude them from the NIXL agent's UCX context, so same-host transfers use RDMA.
+
 ### Choosing a Metadata Backend
 
 Pick based on workload, not operational preference. The choice has structural consequences for what the system can do.
