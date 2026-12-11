@@ -711,7 +711,7 @@ to numeric IPv4 or IPv6 addresses before calling NIXL. Numeric addresses bypass
 DNS, bracketed IPv6 literals are unwrapped, and IPv6 scope IDs are preserved.
 The resolved endpoint is retained with the loaded peer for lifecycle tracking.
 
-**Optional NIC pinning.** `MX_RDMA_NIC_PIN=auto` probes PCIe topology at agent init and pins `UCX_NET_DEVICES` to a NUMA-local IB NIC per worker. Workaround for [openucx/ucx#11259](https://github.com/openucx/ucx/issues/11259); see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) for details.
+**Optional NIC pinning.** `MX_RDMA_NIC_PIN=auto` probes PCIe topology at agent init and pins `UCX_NET_DEVICES` to a NUMA-local IB NIC per worker. The probe counts the host's GPUs of the running platform's vendor (NVIDIA display controllers on CUDA; AMD display controllers and processing accelerators on ROCm), and skips NICs the container cannot use, including RoCE ports with no GID in its network namespace. Workaround for [openucx/ucx#11259](https://github.com/openucx/ucx/issues/11259); see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) for details.
 
 ### vLLM Loader
 

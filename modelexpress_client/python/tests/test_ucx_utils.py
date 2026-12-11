@@ -459,6 +459,7 @@ def test_host_gpu_listing_ignores_cuda_visibility(monkeypatch, tmp_path):
         (devices / bdf / "vendor").write_text(f"{vendor}\n")
         (devices / bdf / "class").write_text(f"{pci_class}\n")
 
+    monkeypatch.setattr(ucx_utils.torch.version, "hip", None, raising=False)
     real_listdir, real_open = os.listdir, open
     monkeypatch.setattr(
         ucx_utils.os,
@@ -491,3 +492,134 @@ def test_host_gpu_listing_is_empty_when_sysfs_is_unreadable(monkeypatch):
     monkeypatch.setattr(ucx_utils.os, "listdir", _boom)
 
     assert ucx_utils._host_gpu_bdfs() == []
+
+
+_ROCE_GID = "0000:0000:0000:0000:0000:ffff:0afa:8f5b"
+
+
+def _write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{text}\n")
+
+
+def _add_pci_device(root, bdf, vendor, pci_class):
+    device = root / "sys/bus/pci/devices" / bdf
+    _write(device / "vendor", vendor)
+    _write(device / "class", pci_class)
+
+
+def _add_rdma_nic(root, name, *, uverbs, link_layer="Ethernet", gids=()):
+    """One HCA as sysfs shows it inside a container: port 1 with its link
+    layer, rate and first four GID entries, and its uverbs device exposed."""
+    nic = root / "sys/class/infiniband" / name
+    port = nic / "ports/1"
+    _write(port / "link_layer", link_layer)
+    _write(port / "rate", "400 Gb/sec (4X NDR)")
+    for index in range(4):
+        gid = gids[index] if index < len(gids) else ucx_utils._ZERO_GID
+        _write(port / "gids" / str(index), gid)
+    (nic / "device/infiniband_verbs" / uverbs).mkdir(parents=True)
+    _write(root / "dev/infiniband" / uverbs, "")
+
+
+def _redirect_sysfs(monkeypatch, root):
+    """Serve /sys and /dev from ``root`` to the module's filesystem reads."""
+    real_listdir, real_isdir, real_exists = os.listdir, os.path.isdir, os.path.exists
+    real_readlink, real_realpath = os.readlink, os.path.realpath
+    real_read_str, real_read_int = ucx_utils._read_str_file, ucx_utils._read_int_file
+
+    def moved(path):
+        path = os.fspath(path)
+        return f"{root}{path}" if path.startswith(("/sys/", "/dev/")) else path
+
+    monkeypatch.setattr(ucx_utils.os, "listdir", lambda p=".": real_listdir(moved(p)))
+    monkeypatch.setattr(ucx_utils.os.path, "isdir", lambda p: real_isdir(moved(p)))
+    monkeypatch.setattr(ucx_utils.os.path, "exists", lambda p: real_exists(moved(p)))
+    monkeypatch.setattr(ucx_utils.os, "readlink", lambda p: real_readlink(moved(p)))
+    monkeypatch.setattr(ucx_utils.os.path, "realpath", lambda p: real_realpath(moved(p)))
+    monkeypatch.setattr(ucx_utils, "_read_str_file", lambda p: real_read_str(moved(p)))
+    monkeypatch.setattr(ucx_utils, "_read_int_file", lambda p: real_read_int(moved(p)))
+
+
+# PCI identities read from an MI355X host: each Instinct accelerator enumerates
+# as a processing accelerator behind an AMD-owned PCIe bridge.
+_MI355X_HOST = [
+    ("0000:07:00.0", "0x1002", "0x060400"),  # AMD PCIe bridge
+    ("0000:08:00.0", "0x1002", "0x120000"),  # AMD Instinct accelerator
+    ("0000:38:00.0", "0x1002", "0x060400"),  # AMD PCIe bridge
+    ("0000:39:00.0", "0x1002", "0x120000"),  # AMD Instinct accelerator
+    ("0000:c7:00.0", "0x15b3", "0x020700"),  # Mellanox NIC
+]
+
+
+def test_host_gpu_listing_counts_amd_gpus_on_rocm(monkeypatch, tmp_path):
+    for bdf, vendor, pci_class in [
+        *_MI355X_HOST,
+        ("0000:c1:00.0", "0x1002", "0x030000"),  # AMD Radeon display controller
+        ("0000:9a:00.0", "0x10de", "0x030200"),  # NVIDIA 3D controller
+    ]:
+        _add_pci_device(tmp_path, bdf, vendor, pci_class)
+    _redirect_sysfs(monkeypatch, tmp_path)
+    monkeypatch.setattr(ucx_utils.torch.version, "hip", "7.15.26333", raising=False)
+
+    assert ucx_utils._host_gpu_bdfs() == ["0000:08:00.0", "0000:39:00.0", "0000:c1:00.0"]
+
+
+def test_host_gpu_listing_ignores_amd_devices_on_cuda(monkeypatch, tmp_path):
+    for bdf, vendor, pci_class in [*_MI355X_HOST, ("0000:9a:00.0", "0x10de", "0x030200")]:
+        _add_pci_device(tmp_path, bdf, vendor, pci_class)
+    _redirect_sysfs(monkeypatch, tmp_path)
+    monkeypatch.setattr(ucx_utils.torch.version, "hip", None, raising=False)
+
+    assert ucx_utils._host_gpu_bdfs() == ["0000:9a:00.0"]
+
+
+def test_roce_port_without_a_gid_in_the_namespace_is_unusable(monkeypatch, tmp_path):
+    _add_rdma_nic(tmp_path, "mlx5_0", uverbs="uverbs0")
+    _redirect_sysfs(monkeypatch, tmp_path)
+
+    assert not ucx_utils._roce_port_has_gid("mlx5_0")
+
+
+def test_roce_port_with_a_gid_is_usable(monkeypatch, tmp_path):
+    zero = ucx_utils._ZERO_GID
+    _add_rdma_nic(tmp_path, "mlx5_7", uverbs="uverbs7", gids=(zero, zero, zero, _ROCE_GID))
+    _redirect_sysfs(monkeypatch, tmp_path)
+
+    assert ucx_utils._roce_port_has_gid("mlx5_7")
+
+
+def test_infiniband_port_is_not_filtered_on_gids(monkeypatch, tmp_path):
+    _add_rdma_nic(tmp_path, "mlx5_0", uverbs="uverbs0", link_layer="InfiniBand")
+    _redirect_sysfs(monkeypatch, tmp_path)
+
+    assert ucx_utils._roce_port_has_gid("mlx5_0")
+
+
+def _pod_seeing_every_host_hca(root):
+    """Eight RoCE HCAs, all visible with their uverbs devices, as a shared RDMA
+    device plugin presents them; only mlx5_7, behind the pod's own interface,
+    has GIDs in its network namespace. Reproduces an MI355X RoCE pod."""
+    zero = ucx_utils._ZERO_GID
+    for index in range(8):
+        gids = (zero, zero, zero, _ROCE_GID) if index == 7 else ()
+        _add_rdma_nic(root, f"mlx5_{index}", uverbs=f"uverbs{index}", gids=gids)
+
+
+def test_compute_nics_skip_roce_ports_outside_the_namespace(monkeypatch, tmp_path):
+    _pod_seeing_every_host_hca(tmp_path)
+    _redirect_sysfs(monkeypatch, tmp_path)
+
+    assert [nic[0] for nic in ucx_utils._list_compute_ib_nics()] == ["mlx5_7"]
+
+
+def test_auto_pin_puts_an_amd_rank_on_the_pod_rail(monkeypatch, tmp_path):
+    _pod_seeing_every_host_hca(tmp_path)
+    for bdf, vendor, pci_class in _MI355X_HOST:
+        _add_pci_device(tmp_path, bdf, vendor, pci_class)
+    _redirect_sysfs(monkeypatch, tmp_path)
+    monkeypatch.setattr(ucx_utils.torch.version, "hip", "7.15.26333", raising=False)
+    monkeypatch.setattr(ucx_utils.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(ucx_utils, "_gpu_pci_bdf", lambda device_id: "0000:39:00.0")
+
+    assert ucx_utils.probe_nic_pin_for_device(0) == "mlx5_7:1"
