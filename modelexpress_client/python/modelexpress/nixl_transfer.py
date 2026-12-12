@@ -54,6 +54,12 @@ if _nixl_api is not None:
 
 
 SUPPORTED_NIXL_BACKENDS = ("UCX", "LIBFABRIC")
+# How often fetch_remote_and_wait re-sends a metadata request that has had no
+# reply. NIXL's socket metadata exchange connects once per request and drops the
+# request if the TCP handshake does not complete within about a second, so one
+# lost SYN loses the request. A re-sent request reconnects, and a second reply
+# for metadata already loaded changes nothing in NIXL.
+METADATA_REFETCH_INTERVAL_SECONDS = 5.0
 DEFAULT_NIXL_BACKEND = "UCX"
 NIXL_DRAM_MEM_TYPE = "DRAM"
 NIXL_VRAM_MEM_TYPE = "VRAM"
@@ -1126,14 +1132,22 @@ class NixlTransferManager:
         ip: str,
         port: int,
         timeout_seconds: float = 120.0,
+        refetch_interval_seconds: float = METADATA_REFETCH_INTERVAL_SECONDS,
     ) -> None:
         """Fetch remote NIXL agent metadata via the P2P listen thread.
 
         Initiates an async fetch and polls until the remote agent's metadata
-        is loaded locally. Used in P2P mode instead of add_remote_agent().
+        is loaded locally, re-sending the request every
+        ``refetch_interval_seconds`` until then (see
+        ``METADATA_REFETCH_INTERVAL_SECONDS``). Used in P2P mode instead of
+        add_remote_agent().
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+        if not refetch_interval_seconds > 0:
+            raise ValueError(
+                f"refetch_interval_seconds must be positive, got {refetch_interval_seconds}"
+            )
 
         metadata_ip = _resolve_metadata_host(ip, port)
         logger.info(
@@ -1141,21 +1155,35 @@ class NixlTransferManager:
             remote_agent_name, metadata_ip, port, ip,
         )
         self._agent.fetch_remote_metadata(remote_agent_name, metadata_ip, port)
+        requests = 1
 
         start = time.perf_counter()
+        next_request = start + refetch_interval_seconds
         while True:
-            if time.perf_counter() - start >= timeout_seconds:
+            now = time.perf_counter()
+            elapsed = now - start
+            if elapsed >= timeout_seconds:
                 raise TimeoutError(
                     f"Timed out waiting for remote metadata from "
-                    f"{remote_agent_name} at {ip}:{port}"
+                    f"{remote_agent_name} at {ip}:{port} "
+                    f"({requests} request(s) in {elapsed:.1f}s)"
                 )
             if self._agent.check_remote_metadata(remote_agent_name):
+                resent = f", {requests} requests" if requests > 1 else ""
                 logger.info(
                     f"Remote metadata loaded for {remote_agent_name} "
-                    f"({time.perf_counter() - start:.2f}s)"
+                    f"({elapsed:.2f}s{resent})"
                 )
                 self._remote_agents[remote_agent_name] = (metadata_ip, port)
                 return
+            if now >= next_request:
+                requests += 1
+                logger.warning(
+                    "No metadata from %s at %s:%s after %.1fs; sending request %d",
+                    remote_agent_name, metadata_ip, port, elapsed, requests,
+                )
+                self._agent.fetch_remote_metadata(remote_agent_name, metadata_ip, port)
+                next_request = now + refetch_interval_seconds
             time.sleep(0.01)
 
     def add_remote_agent(self, source_metadata: bytes) -> str:
