@@ -701,7 +701,7 @@ Manages a NIXL agent and RDMA transfers for a single GPU worker:
 | `register_arena(arena, tensors)` | Register the used VMM arena range once through dmabuf when the active accelerator backend supports the VMM arena fast path, then publish every tensor descriptor against that single MR. Falls back to per-tensor registration when a tensor lies outside the arena range, or when the arena spans several `cuMemCreate` handles (a single MR cannot be addressed by cuda_ipc then; override with `MX_ARENA_SINGLE_MR=1`). Host-memory tensors never lie in the arena; they are registered as DRAM next to the arena MR and do not trigger the fallback |
 | `register_additional_tensors(tensors)` | Append tensors to an already-registered catalog instead of replacing it (`register_tensors` / `register_arena` replace the name -> tensor catalog). Tensors fully covered by the main or a prior appended registration reuse its range; only uncovered ranges are registered. The call refreshes agent metadata, skips names already registered at the same address, and rejects a name registered at a different address. Uncovered host-memory tensors get their own DRAM registration. Used by the speculative draft pass on the main load's agent |
 | `deregister_tensors(names)` | Release tensors added by `register_additional_tensors` (catalog entries and, once unused, their registration handle). Base-catalog names are ignored; `shutdown()` releases those |
-| `fetch_remote_and_wait(agent_name, ip, port)` | P2P: fetch remote NIXL metadata via listen thread (polls until loaded) |
+| `fetch_remote_and_wait(agent_name, ip, port)` | P2P: fetch remote NIXL metadata via listen thread (polls until loaded, re-sending an unanswered request every 5 s) |
 | `receive_from_source(source_metadata, source_tensors, ..., remote_agent_name)` | Execute RDMA read transfer; `remote_agent_name` skips `add_remote_agent` (P2P). Reads are grouped by (source, local) memory type, one NIXL transfer per group; every group is prepared before any transfer starts. A source descriptor with an unknown `mem_type` raises `ManifestMismatchError` |
 | `shutdown()` | Clean up NIXL agent and resources |
 
@@ -709,6 +709,12 @@ For socket metadata exchange, `fetch_remote_and_wait` resolves worker hostnames
 to numeric IPv4 or IPv6 addresses before calling NIXL. Numeric addresses bypass
 DNS, bracketed IPv6 literals are unwrapped, and IPv6 scope IDs are preserved.
 The resolved endpoint is retained with the loaded peer for lifecycle tracking.
+NIXL connects to the peer's listen thread once per request and drops the
+request if the TCP handshake does not complete within about a second, so a
+single lost SYN would otherwise leave the request unanswered until the
+timeout. `fetch_remote_and_wait` therefore re-sends the request every
+`METADATA_REFETCH_INTERVAL_SECONDS` (5 s) until the metadata loads; a second
+reply for metadata already loaded is a no-op in NIXL.
 
 **Optional NIC pinning.** `MX_RDMA_NIC_PIN=auto` probes PCIe topology at agent init and pins `UCX_NET_DEVICES` to a NUMA-local IB NIC per worker. Workaround for [openucx/ucx#11259](https://github.com/openucx/ucx/issues/11259); see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) for details.
 
